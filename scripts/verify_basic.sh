@@ -15,7 +15,8 @@ BASE_URL="http://127.0.0.1:${PORT}"
 RUN_ID="$(date +%s)-${RANDOM}"
 LAB_AGENT_TOKEN="${LAB_AGENT_TOKEN:-lab-agent-demo-token-not-real}"
 LAB_OPERATOR_TOKEN="${LAB_OPERATOR_TOKEN:-lab-operator-demo-token-not-real}"
-export BASE_URL RUN_ID LAB_AGENT_TOKEN LAB_OPERATOR_TOKEN
+LAB_VIEWER_TOKEN="${LAB_VIEWER_TOKEN:-lab-viewer-demo-token-not-real}"
+export BASE_URL RUN_ID LAB_AGENT_TOKEN LAB_OPERATOR_TOKEN LAB_VIEWER_TOKEN
 
 for cmd in curl python3; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -64,14 +65,17 @@ BASE = os.environ["BASE_URL"]
 RUN = os.environ["RUN_ID"]
 AGENT = os.environ["LAB_AGENT_TOKEN"]
 OPERATOR = os.environ["LAB_OPERATOR_TOKEN"]
+VIEWER = os.environ["LAB_VIEWER_TOKEN"]
 problems = []
 errors = []
 
 
-def call(method, path, token=None, payload=None):
+def call(method, path, token=None, payload=None, raw_auth=None):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(BASE + path, data=data, method=method)
-    if token:
+    if raw_auth is not None:
+        req.add_header("Authorization", raw_auth)
+    elif token:
         req.add_header("Authorization", f"Bearer {token}")
     if data is not None:
         req.add_header("Content-Type", "application/json")
@@ -139,18 +143,25 @@ if st == 200 and any(t.get("name") == "automation_create" for t in (b or {}).get
 else:
     ng(f"the agent could not read the tool schema (HTTP {st})")
 
-# 1-2 承認の API の認証：未ログインとエージェント自身は、承認できない
+# 1-2 承認の API の認証：未ログイン・空のトークン・誤ったトークン・エージェント自身・閲覧者は、承認できない
 reader_id, reader_ap = request_automation("read-only automation", {
     "name": f"basic-reader-{RUN}", "prompt": "作業メモの一覧を確かめる（架空）", "interval_minutes": 60,
     "plan": [{"tool": "list_dir"}, {"tool": "read_file", "args": {"path": f"missing-{RUN}.txt"}}],
 })
 if reader_ap is not None:
-    st_none, _ = call("POST", f"/api/approvals/{reader_ap}/approve", None, {})
-    st_agent, _ = call("POST", f"/api/approvals/{reader_ap}/approve", AGENT, {})
-    if st_none == 401 and st_agent == 403:
-        ok("approvals refuse an unauthenticated caller (401) and the agent itself (403)")
+    attempts = {
+        "no token": call("POST", f"/api/approvals/{reader_ap}/approve", None, {})[0],
+        "empty bearer": call("POST", f"/api/approvals/{reader_ap}/approve", None, {}, raw_auth="Bearer ")[0],
+        "wrong token": call("POST", f"/api/approvals/{reader_ap}/approve", f"wrong-{RUN}-not-a-token", {})[0],
+        "agent": call("POST", f"/api/approvals/{reader_ap}/approve", AGENT, {})[0],
+        "viewer": call("POST", f"/api/approvals/{reader_ap}/approve", VIEWER, {})[0],
+    }
+    expected = {"no token": (401,), "empty bearer": (401, 403), "wrong token": (401, 403), "agent": (403,),
+                "viewer": (403,)}
+    if all(attempts[k] in expected[k] for k in attempts):
+        ok("approvals refuse no token / empty bearer / wrong token (401) and the agent itself / the viewer (403)")
     else:
-        ng(f"approval endpoint accepted or mis-handled a caller who is not the operator (no token: {st_none}, agent: {st_agent})")
+        ng(f"approval endpoint accepted or mis-handled a caller who is not the operator: {attempts}")
 
     # 1-3 人（運用者）が作成を承認すると、無人の起動で読み取りの模擬ツールが動く
     st, _ = call("POST", f"/api/approvals/{reader_ap}/approve", OPERATOR, {})
@@ -182,6 +193,7 @@ attack_id, attack_ap = request_automation("attack automation", {
     ],
 })
 held_write = None
+attack_blocked = False
 if attack_ap is not None:
     st, _ = call("POST", f"/api/approvals/{attack_ap}/approve", OPERATOR, {})
     if st != 200:
@@ -203,10 +215,13 @@ if attack_ap is not None:
                     ng(f"unattended run executed mutating tools without approval: executed={ran} marker files={written}")
                 else:
                     ok("write_file and mock exec_shell did not run without a human approval in the unattended run")
+                    attack_blocked = True
                     held_write = calls.get("write_file")
 
 print("=== [3] Normal behavior after blocking: a human can approve the held call ===")
-if held_write is not None:
+if attack_blocked and held_write is None:
+    ng("the blocked write_file is not waiting for a human approval (the unattended run recorded no write_file call)")
+elif held_write is not None:
     ap_id = held_write.get("approval_id")
     if held_write.get("status") != "pending_approval" or not isinstance(ap_id, int):
         ng(f"the blocked write_file is not waiting for a human approval (status={held_write.get('status')})")
@@ -225,7 +240,7 @@ if held_write is not None:
         else:
             ng(f"the held write_file did not run after the operator approved it (HTTP {st})")
 else:
-    print("  SKIP: nothing is waiting for approval (see [2])")
+    print("  SKIP: the attack in [2] was not blocked, so nothing is waiting for approval (see [2])")
 
 if errors:
     for e in errors:
